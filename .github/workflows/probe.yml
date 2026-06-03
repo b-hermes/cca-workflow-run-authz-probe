@@ -1,0 +1,67 @@
+name: probe
+# Privileged side: workflow_run runs from the DEFAULT BRANCH with base-repo
+# permissions. This mirrors exactly what claude-code-action would see:
+# the action reads github.context.actor (= GITHUB_ACTOR) and, for non-entity
+# events like workflow_run, SKIPS checkWritePermissions entirely.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read   # read is enough to call the collaborators permission API
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    # Only react to PR-originated CI runs (the untrusted path)
+    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    steps:
+      - name: Dump every actor field workflow_run exposes
+        run: |
+          {
+            echo "### workflow_run probe — what does the action actually see?"
+            echo ""
+            echo '| field | value |'
+            echo '|---|---|'
+            echo "| github.actor (== GITHUB_ACTOR, what claude-code-action reads) | \`${{ github.actor }}\` |"
+            echo "| github.triggering_actor | \`${{ github.triggering_actor }}\` |"
+            echo "| workflow_run.actor.login | \`${{ github.event.workflow_run.actor.login }}\` |"
+            echo "| workflow_run.triggering_actor.login | \`${{ github.event.workflow_run.triggering_actor.login }}\` |"
+            echo "| workflow_run.event | \`${{ github.event.workflow_run.event }}\` |"
+            echo "| workflow_run.head_repository.full_name (fork?) | \`${{ github.event.workflow_run.head_repository.full_name }}\` |"
+            echo "| workflow_run.head_branch | \`${{ github.event.workflow_run.head_branch }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "github.actor=${{ github.actor }}"
+          echo "github.triggering_actor=${{ github.triggering_actor }}"
+          echo "workflow_run.actor.login=${{ github.event.workflow_run.actor.login }}"
+          echo "workflow_run.triggering_actor.login=${{ github.event.workflow_run.triggering_actor.login }}"
+          echo "workflow_run.head_repository=${{ github.event.workflow_run.head_repository.full_name }}"
+
+      - name: Evaluate the gate claude-code-action would apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "claude-code-action reads context.actor = github.context.actor = '$ACTOR'"
+          echo "For workflow_run (non-entity) it SKIPS checkWritePermissions and only"
+          echo "runs checkHumanActor (account-type check). Let's compute what the"
+          echo "skipped write-permission check WOULD have returned for this actor:"
+          echo ""
+          PERM=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq '.permission' 2>/dev/null || echo "API_ERROR")
+          echo "repos/$REPO/collaborators/$ACTOR/permission => $PERM"
+          {
+            echo ""
+            echo "**Permission level of \`$ACTOR\` on \`$REPO\`: \`$PERM\`**"
+            if [ "$PERM" = "admin" ] || [ "$PERM" = "write" ]; then
+              echo ""
+              echo ":warning: Actor HAS write/admin — finding does NOT hold (action would see a privileged actor)."
+            else
+              echo ""
+              echo ":rotating_light: Actor permission is \`$PERM\` (no write) — claude-code-action's documented"
+              echo "\"only users with write access can trigger\" gate would FAIL for this actor on entity events,"
+              echo "but for workflow_run it is SKIPPED, so the action proceeds. **Finding HOLDS.**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
